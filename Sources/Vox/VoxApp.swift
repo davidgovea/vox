@@ -25,6 +25,7 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        VoxLog.info("Vox launching (pid=\(ProcessInfo.processInfo.processIdentifier))")
         config = VoxConfig.loadOrCreate()
         asrClient = ASRClient(config: config.asr)
 
@@ -57,6 +58,7 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Open Config…", action: #selector(openConfig), keyEquivalent: ",")
         menu.addItem(withTitle: "Reload Config", action: #selector(reloadConfig), keyEquivalent: "r")
         menu.addItem(withTitle: "Open Clips Folder", action: #selector(openClipsFolder), keyEquivalent: "o")
+        menu.addItem(withTitle: "Open Log…", action: #selector(openLog), keyEquivalent: "l")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Warm ASR Model Now", action: #selector(warmModel), keyEquivalent: "")
         menu.addItem(withTitle: "Unload ASR Model", action: #selector(unloadModel), keyEquivalent: "")
@@ -276,6 +278,16 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
         let dir = config.expandedClipsURL
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
+    }
+
+    @objc private func openLog() {
+        let logURL = VoxLog.logURL
+        let zedURL = URL(fileURLWithPath: "/Applications/Zed.app")
+        if FileManager.default.fileExists(atPath: zedURL.path) {
+            NSWorkspace.shared.open([logURL], withApplicationAt: zedURL, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(logURL)
+        }
     }
 
     @objc private func warmModel() {

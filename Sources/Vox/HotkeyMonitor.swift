@@ -37,7 +37,7 @@ public final class HotkeyMonitor: @unchecked Sendable {
             (1 << CGEventType.keyDown.rawValue)
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        guard let tap = CGEvent.tapCreate(
+        let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
@@ -49,7 +49,10 @@ public final class HotkeyMonitor: @unchecked Sendable {
                 return Unmanaged.passUnretained(event)
             },
             userInfo: refcon
-        ) else {
+        )
+        let tapCreated = tap != nil
+        VoxLog.info("HotkeyMonitor.start: AXIsProcessTrusted=\(AXIsProcessTrusted()) CGPreflightListen=\(CGPreflightListenEventAccess()) tapCreated=\(tapCreated)")
+        guard let tap else {
             return false
         }
 
@@ -105,6 +108,7 @@ public final class HotkeyMonitor: @unchecked Sendable {
             }
 
             guard type == .flagsChanged else { return }
+            VoxLog.info("flagsChanged keyCode=\(keyCode) flags=\(flags.rawValue) watchedKey=\(self.config.key.rawValue)")
 
             let isWatchedKey: Bool
             switch self.config.key {

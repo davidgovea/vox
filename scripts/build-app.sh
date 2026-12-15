@@ -42,8 +42,19 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
-# Ad-hoc sign so macOS Accessibility & Microphone permissions persist cleanly across launches.
-codesign --force --deep --sign - "$APP_DIR"
+# Sign with a stable local code-signing identity if available so macOS TCC
+# (Accessibility & Microphone) permissions persist across rebuilds.
+SIGN_ID="${VOX_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/1\) /{print $2; exit}')"
+fi
+if [ -n "$SIGN_ID" ]; then
+    echo "Signing with identity: $SIGN_ID"
+    codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+else
+    echo "Signing ad-hoc (no local code-signing identity found)"
+    codesign --force --deep --sign - "$APP_DIR"
+fi
 
 echo "Built: $APP_DIR"
 echo "Run:   open \"$APP_DIR\""
