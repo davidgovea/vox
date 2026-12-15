@@ -9,6 +9,7 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
     private var recentSubmenu: NSMenu?
+    private var livePreviewSubmenu: NSMenu?
     private var config: VoxConfig = .default
     private var hotkeyMonitor: HotkeyMonitor?
     private var permissionPollTimer: Timer?
@@ -67,6 +68,12 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(recentItem)
         self.recentSubmenu = submenu
 
+        let previewItem = NSMenuItem(title: "Live Preview", action: nil, keyEquivalent: "")
+        let previewMenu = NSMenu()
+        previewItem.submenu = previewMenu
+        menu.addItem(previewItem)
+        self.livePreviewSubmenu = previewMenu
+
         menu.addItem(.separator())
         menu.addItem(withTitle: "Open Config…", action: #selector(openConfig), keyEquivalent: ",")
         menu.addItem(withTitle: "Reload Config", action: #selector(reloadConfig), keyEquivalent: "r")
@@ -89,6 +96,26 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         rebuildRecentMenu()
+        rebuildLivePreviewMenu()
+    }
+
+    private func rebuildLivePreviewMenu() {
+        guard let submenu = livePreviewSubmenu else { return }
+        submenu.removeAllItems()
+
+        let current = config.livePreview ?? .local
+        let options: [(VoxConfig.LivePreviewMode, String)] = [
+            (.local, "Local MLX (100% offline)"),
+            (.apple, "Apple On-Device (zero extra RAM)"),
+            (.off, "Off (waveform only)"),
+        ]
+        for (mode, title) in options {
+            let item = NSMenuItem(title: title, action: #selector(selectLivePreviewMode(_:)), keyEquivalent: "")
+            item.representedObject = mode.rawValue
+            item.state = (mode == current) ? .on : .off
+            item.target = self
+            submenu.addItem(item)
+        }
     }
 
     private func rebuildRecentMenu() {
@@ -175,8 +202,10 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             break
         }
 
-        // On-device Speech Recognition (for lightweight live word preview)
-        LiveTranscriber.requestPermissionIfNeeded()
+        // On-device Speech Recognition (only if Apple preview mode is selected)
+        if config.livePreview == .apple {
+            LiveTranscriber.requestPermissionIfNeeded()
+        }
 
         // Accessibility permission (needed for CGEventTap + Cmd+V injection)
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
@@ -243,7 +272,8 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             asrClient?.prewarm()
         }
 
-        liveTranscriber.start { [weak self] partial in
+        let previewMode = config.livePreview ?? .local
+        liveTranscriber.start(mode: previewMode, asrClient: asrClient) { [weak self] partial in
             Task { @MainActor in
                 self?.hud.state.liveText = partial
             }
@@ -391,6 +421,18 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func revealHistoryClip(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    @objc private func selectLivePreviewMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = VoxConfig.LivePreviewMode(rawValue: raw) else { return }
+        config.livePreview = mode
+        config.save()
+        if mode == .apple {
+            LiveTranscriber.requestPermissionIfNeeded()
+        }
+        rebuildLivePreviewMenu()
+        hud.showDone("Live Preview: \(mode.rawValue)")
     }
 
     @objc private func openConfig() {

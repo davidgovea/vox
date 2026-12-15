@@ -1,8 +1,15 @@
 import Foundation
 
 public struct VoxConfig: Codable, Sendable, Equatable {
+    public enum LivePreviewMode: String, Codable, Sendable, Equatable {
+        case apple
+        case local
+        case off
+    }
+
     public var clipsDirectory: String
     public var audioFormat: AudioFormat
+    public var livePreview: LivePreviewMode?
     public var hotkey: HotkeyConfig
     public var asr: ASRConfig
     public var rules: [TargetRule]
@@ -119,6 +126,7 @@ public struct VoxConfig: Codable, Sendable, Equatable {
         VoxConfig(
             clipsDirectory: "~/.local/share/vox/clips",
             audioFormat: .wav,
+            livePreview: .local,
             hotkey: HotkeyConfig(key: .rightOption, holdThresholdMs: 150),
             asr: ASRConfig(
                 model: "mlx-community/parakeet-tdt-0.6b-v3",
@@ -181,15 +189,20 @@ public struct VoxConfig: Codable, Sendable, Equatable {
         }
 
         let config = VoxConfig.default
+        config.save(to: url)
+        return config
+    }
+
+    public func save(to url: URL = defaultConfigURL) {
+        let fm = FileManager.default
         do {
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            let data = try encoder.encode(config)
+            let data = try encoder.encode(self)
             try data.write(to: url, options: .atomic)
         } catch {
-            fputs("[vox] Failed to write default config to \(url.path): \(error)\n", stderr)
+            fputs("[vox] Failed to write config to \(url.path): \(error)\n", stderr)
         }
-        return config
     }
 }
