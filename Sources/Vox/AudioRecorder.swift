@@ -25,6 +25,7 @@ public final class AudioRecorder: @unchecked Sendable {
     private var startedAt: Date?
 
     public var onLevel: (@Sendable (Float) -> Void)?
+    public var onAudioBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
 
     public init() {}
 
@@ -85,6 +86,7 @@ public final class AudioRecorder: @unchecked Sendable {
         )
 
         let levelCallback = self.onLevel
+        let bufferCallback = self.onAudioBuffer
         let writeLock = NSLock()
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in
@@ -92,6 +94,7 @@ public final class AudioRecorder: @unchecked Sendable {
                 let rms = Self.computeRMS(buffer: buffer)
                 levelCallback(rms)
             }
+            bufferCallback?(buffer)
 
             let ratio = targetFormat.sampleRate / inputFormat.sampleRate
             let outCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
@@ -165,17 +168,32 @@ public final class AudioRecorder: @unchecked Sendable {
     }
 
     private static func computeRMS(buffer: AVAudioPCMBuffer) -> Float {
-        guard let channelData = buffer.floatChannelData else { return 0 }
         let frames = Int(buffer.frameLength)
         guard frames > 0 else { return 0 }
-        let samples = channelData[0]
+
         var sum: Float = 0
-        for i in 0..<frames {
-            let s = samples[i]
-            sum += s * s
+        if let channelData = buffer.floatChannelData {
+            let samples = channelData[0]
+            for i in 0..<frames {
+                let s = samples[i]
+                sum += s * s
+            }
+        } else if let channelData = buffer.int16ChannelData {
+            let samples = channelData[0]
+            let scale: Float = 1.0 / Float(Int16.max)
+            for i in 0..<frames {
+                let s = Float(samples[i]) * scale
+                sum += s * s
+            }
+        } else {
+            return 0
         }
+
         let rms = sqrt(sum / Float(frames))
-        // Scale gently into [0, 1] for HUD visualization
-        return min(1.0, max(0.0, rms * 8.0))
+        guard rms > 1e-6 else { return 0 }
+        // Log dBFS mapping: -52 dB (quiet room) -> 0.0, -10 dB (loud speech) -> 1.0
+        let db = 20.0 * log10(rms)
+        let normalized = (db + 52.0) / 42.0
+        return min(1.0, max(0.0, normalized))
     }
 }

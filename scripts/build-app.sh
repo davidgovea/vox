@@ -38,6 +38,8 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Vox records audio while you hold Option to attach clips to AI agents or transcribe locally.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Vox uses on-device speech recognition for a lightweight live word preview while you hold Option.</string>
 </dict>
 </plist>
 EOF

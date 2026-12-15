@@ -5,13 +5,16 @@ import Foundation
 
 @main
 @MainActor
-final class VoxAppDelegate: NSObject, NSApplicationDelegate {
+final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
+    private var recentSubmenu: NSMenu?
     private var config: VoxConfig = .default
     private var hotkeyMonitor: HotkeyMonitor?
     private var permissionPollTimer: Timer?
     private let recorder = AudioRecorder()
+    private let liveTranscriber = LiveTranscriber()
+    private let history = HistoryStore()
     private let hud = HUDPanelController()
     private var asrClient: ASRClient?
     private var activeTarget: ResolvedTarget?
@@ -49,10 +52,20 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        menu.delegate = self
+
         let status = NSMenuItem(title: "Ready · Hold \(hotkeyDisplayName())", action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
         self.statusMenuItem = status
+
+        menu.addItem(.separator())
+
+        let recentItem = NSMenuItem(title: "Recent Dictations", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        recentItem.submenu = submenu
+        menu.addItem(recentItem)
+        self.recentSubmenu = submenu
 
         menu.addItem(.separator())
         menu.addItem(withTitle: "Open Config…", action: #selector(openConfig), keyEquivalent: ",")
@@ -71,6 +84,66 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
 
         item.menu = menu
         self.statusItem = item
+        rebuildRecentMenu()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        rebuildRecentMenu()
+    }
+
+    private func rebuildRecentMenu() {
+        guard let submenu = recentSubmenu else { return }
+        submenu.removeAllItems()
+
+        let entries = history.all()
+        if entries.isEmpty {
+            let empty = NSMenuItem(title: "No dictations yet", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            submenu.addItem(empty)
+            return
+        }
+
+        let timeFormatter = DateFormatter()
+        timeFormatter.dateFormat = "HH:mm"
+
+        for entry in entries.prefix(12) {
+            let stamp = timeFormatter.string(from: entry.timestamp)
+            let preview: String
+            if let text = entry.transcript, !text.isEmpty {
+                let clipped = text.count > 42 ? String(text.prefix(42)) + "…" : text
+                preview = "\"\(clipped)\""
+            } else {
+                preview = URL(fileURLWithPath: entry.clipPath).lastPathComponent
+            }
+
+            let row = NSMenuItem(title: "\(stamp) · \(entry.targetLabel) · \(preview)", action: nil, keyEquivalent: "")
+            let entryMenu = NSMenu()
+
+            let copyPathItem = NSMenuItem(title: "Copy Audio Path", action: #selector(copyHistoryPath(_:)), keyEquivalent: "")
+            copyPathItem.representedObject = entry.clipPath
+            copyPathItem.target = self
+            entryMenu.addItem(copyPathItem)
+
+            if let transcript = entry.transcript, !transcript.isEmpty {
+                let copyTextItem = NSMenuItem(title: "Copy Transcript", action: #selector(copyHistoryTranscript(_:)), keyEquivalent: "")
+                copyTextItem.representedObject = transcript
+                copyTextItem.target = self
+                entryMenu.addItem(copyTextItem)
+            } else {
+                let transcribeItem = NSMenuItem(title: "Transcribe & Copy Text", action: #selector(transcribeHistoryEntry(_:)), keyEquivalent: "")
+                transcribeItem.representedObject = entry
+                transcribeItem.target = self
+                entryMenu.addItem(transcribeItem)
+            }
+
+            let revealItem = NSMenuItem(title: "Reveal Clip in Finder", action: #selector(revealHistoryClip(_:)), keyEquivalent: "")
+            revealItem.representedObject = entry.clipPath
+            revealItem.target = self
+            entryMenu.addItem(revealItem)
+
+            row.submenu = entryMenu
+            submenu.addItem(row)
+        }
     }
 
     private func setupRecorder() {
@@ -78,6 +151,10 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 self?.hud.state.pushLevel(level)
             }
+        }
+        let transcriber = self.liveTranscriber
+        recorder.onAudioBuffer = { buffer in
+            transcriber.append(buffer)
         }
     }
 
@@ -87,22 +164,25 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { granted in
                 if !granted {
-                    fputs("[vox] Microphone permission denied.\n", stderr)
+                    VoxLog.info("Microphone permission denied.")
                 }
             }
         case .denied, .restricted:
-            fputs("[vox] Microphone permission denied. Enable in System Settings -> Privacy & Security -> Microphone.\n", stderr)
+            VoxLog.info("Microphone permission denied. Enable in System Settings -> Privacy & Security -> Microphone.")
         case .authorized:
             break
         @unknown default:
             break
         }
 
+        // On-device Speech Recognition (for lightweight live word preview)
+        LiveTranscriber.requestPermissionIfNeeded()
+
         // Accessibility permission (needed for CGEventTap + Cmd+V injection)
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(options)
         if !trusted {
-            statusMenuItem?.title = "Accessibility permission required"
+            statusMenuItem?.title = "Waiting for Accessibility permission…"
         }
     }
 
@@ -158,27 +238,37 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
         let target = TargetRouter.resolve(context: context, config: config)
         self.activeTarget = target
 
-        // Pre-warm local ASR in parallel while user speaks — ONLY when text transcription is needed.
+        // Pre-warm local MLX ASR in parallel while user speaks — ONLY when text transcription is needed.
         if target.needsASR {
             asrClient?.prewarm()
+        }
+
+        liveTranscriber.start { [weak self] partial in
+            Task { @MainActor in
+                self?.hud.state.liveText = partial
+            }
         }
 
         do {
             _ = try recorder.start(clipsDirectory: config.expandedClipsURL, format: config.audioFormat)
             hud.showRecording(targetLabel: target.label)
         } catch {
+            _ = liveTranscriber.stop()
             self.activeTarget = nil
             hud.showError("Mic error: \(error.localizedDescription)")
         }
     }
 
     private func cancelDictation() {
+        _ = liveTranscriber.stop()
         recorder.cancel()
         activeTarget = nil
         hud.hide()
     }
 
     private func finishDictation() {
+        let livePreview = liveTranscriber.stop()
+
         guard let target = activeTarget else {
             recorder.cancel()
             hud.hide()
@@ -205,15 +295,18 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
         case .audioPath:
             let rendered = Injector.renderTemplate(target.action.template, path: clipURL.path)
             Injector.pasteText(rendered, autoSubmit: target.action.autoSubmit ?? false)
+            history.add(targetLabel: target.label, clipPath: clipURL.path, transcript: livePreview)
             hud.showDone("Attached · \(target.label)")
 
         case .audioFilePaste:
             Injector.pasteAudioFile(clipURL, autoSubmit: target.action.autoSubmit ?? false)
+            history.add(targetLabel: target.label, clipPath: clipURL.path, transcript: livePreview)
             hud.showDone("Attached · \(target.label)")
 
         case .command:
             if let cmd = target.action.command, !cmd.isEmpty {
                 Injector.runCommand(cmd, path: clipURL.path)
+                history.add(targetLabel: target.label, clipPath: clipURL.path, transcript: livePreview)
                 hud.showDone("Sent · \(target.label)")
             } else {
                 hud.showError("No command configured for \(target.ruleId)")
@@ -226,6 +319,7 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             let autoSubmit = target.action.autoSubmit ?? false
+            let entry = history.add(targetLabel: target.label, clipPath: clipURL.path, transcript: livePreview)
             Task {
                 do {
                     let result = try await asrClient.transcribe(audioURL: clipURL)
@@ -233,6 +327,7 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
                         if result.text.isEmpty {
                             self.hud.showDone("No speech detected")
                         } else {
+                            self.history.updateTranscript(id: entry.id, transcript: result.text)
                             Injector.pasteText(result.text, autoSubmit: autoSubmit)
                             self.hud.showDone("Pasted · \(result.elapsedMs)ms")
                         }
@@ -252,6 +347,50 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
         case .leftOption: return "Left ⌥"
         case .eitherOption: return "⌥"
         }
+    }
+
+    @objc private func copyHistoryPath(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+        hud.showDone("Copied audio path")
+    }
+
+    @objc private func copyHistoryTranscript(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        hud.showDone("Copied transcript")
+    }
+
+    @objc private func transcribeHistoryEntry(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? HistoryEntry, let asrClient else { return }
+        hud.showTranscribing(targetLabel: "Transcribing clip…")
+        let clipURL = URL(fileURLWithPath: entry.clipPath)
+        Task {
+            do {
+                let result = try await asrClient.transcribe(audioURL: clipURL)
+                await MainActor.run {
+                    if !result.text.isEmpty {
+                        self.history.updateTranscript(id: entry.id, transcript: result.text)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(result.text, forType: .string)
+                        self.hud.showDone("Copied transcript · \(result.elapsedMs)ms")
+                    } else {
+                        self.hud.showDone("No speech detected")
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.hud.showError(error.localizedDescription, autoHideAfter: 3.0)
+                }
+            }
+        }
+    }
+
+    @objc private func revealHistoryClip(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
     @objc private func openConfig() {

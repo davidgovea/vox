@@ -78,3 +78,19 @@ import Testing
     #expect(Injector.renderTemplate(nil, path: "/tmp/a.wav") == "/tmp/a.wav")
     #expect(Injector.renderTemplate("@{{path}}", path: "/tmp/a.wav") == "@/tmp/a.wav")
 }
+
+@Test func persistsAndUpdatesHistoryEntries() throws {
+    let tmp = FileManager.default.temporaryDirectory
+        .appendingPathComponent("vox-history-test-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let store = HistoryStore(url: tmp, maxEntries: 2)
+    let first = store.add(targetLabel: "agy · audio", clipPath: "/tmp/1.wav", transcript: "hello")
+    _ = store.add(targetLabel: "Codex · audio", clipPath: "/tmp/2.wav", transcript: nil)
+    store.updateTranscript(id: first.id, transcript: "hello world")
+
+    let reloaded = HistoryStore(url: tmp, maxEntries: 2)
+    #expect(reloaded.all().count == 2)
+    #expect(reloaded.all()[0].clipPath == "/tmp/2.wav")
+    #expect(reloaded.all()[1].transcript == "hello world")
+}

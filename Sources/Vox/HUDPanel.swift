@@ -13,9 +13,16 @@ public final class HUDState: ObservableObject {
 
     @Published public var phase: Phase = .hidden
     @Published public var targetLabel: String = ""
-    @Published public var levels: [CGFloat] = Array(repeating: 0.12, count: 14)
+    @Published public var liveText: String = ""
+    @Published public var levels: [CGFloat] = Array(repeating: 0.12, count: 16)
+
+    private var lastLevelPush: TimeInterval = 0
 
     public func pushLevel(_ level: Float) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastLevelPush >= 0.035 else { return }
+        lastLevelPush = now
+
         let clamped = max(0.10, min(1.0, CGFloat(level)))
         var next = levels
         next.removeFirst()
@@ -23,8 +30,9 @@ public final class HUDState: ObservableObject {
         levels = next
     }
 
-    public func resetLevels() {
-        levels = Array(repeating: 0.12, count: 14)
+    public func reset() {
+        liveText = ""
+        levels = Array(repeating: 0.12, count: 16)
     }
 }
 
@@ -32,7 +40,7 @@ private struct HUDPillView: View {
     @ObservedObject var state: HUDState
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             statusIcon
             VStack(alignment: .leading, spacing: 2) {
                 Text(titleText)
@@ -41,34 +49,43 @@ private struct HUDPillView: View {
                     .lineLimit(1)
                 if !subtitleText.isEmpty {
                     Text(subtitleText)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.72))
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(.white.opacity(state.liveText.isEmpty ? 0.65 : 0.92))
                         .lineLimit(1)
+                        .truncationMode(.head)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
             if state.phase == .recording {
                 HStack(alignment: .center, spacing: 2.5) {
                     ForEach(Array(state.levels.enumerated()), id: \.offset) { _, lvl in
                         RoundedRectangle(cornerRadius: 1.5)
-                            .fill(Color.white.opacity(0.9))
-                            .frame(width: 2.5, height: max(4, lvl * 20))
-                            .animation(.linear(duration: 0.06), value: lvl)
+                            .fill(barColor(for: lvl))
+                            .frame(width: 2.5, height: max(4, lvl * 24))
+                            .animation(.easeOut(duration: 0.06), value: lvl)
                     }
                 }
-                .frame(height: 22)
+                .frame(height: 26)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 15)
+        .padding(.vertical, 10)
+        .frame(width: 420, height: 58)
         .background(
             Capsule()
-                .fill(Color.black.opacity(0.82))
+                .fill(Color.black.opacity(0.84))
                 .overlay(
                     Capsule()
                         .strokeBorder(borderColor.opacity(0.55), lineWidth: 1)
                 )
         )
         .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+    }
+
+    private func barColor(for level: CGFloat) -> Color {
+        if level > 0.72 { return Color(red: 1.0, green: 0.45, blue: 0.45) }
+        return Color.white.opacity(0.92)
     }
 
     @ViewBuilder
@@ -85,11 +102,11 @@ private struct HUDPillView: View {
         case .done:
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)
-                .font(.system(size: 13))
+                .font(.system(size: 14))
         case .error:
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
-                .font(.system(size: 13))
+                .font(.system(size: 14))
         case .hidden:
             EmptyView()
         }
@@ -107,10 +124,28 @@ private struct HUDPillView: View {
 
     private var subtitleText: String {
         switch state.phase {
-        case .recording: return "Release Option to send · Esc to cancel"
-        case .transcribing: return state.targetLabel
-        default: return ""
+        case .recording:
+            if !state.liveText.isEmpty {
+                return slidingWindow(state.liveText, maxChars: 44)
+            }
+            return "Release Option to send · Esc to cancel"
+        case .transcribing:
+            if !state.liveText.isEmpty {
+                return slidingWindow(state.liveText, maxChars: 52)
+            }
+            return state.targetLabel
+        default:
+            return ""
         }
+    }
+
+    private func slidingWindow(_ text: String, maxChars: Int) -> String {
+        guard text.count > maxChars else { return text }
+        let suffix = String(text.suffix(maxChars))
+        if let firstSpace = suffix.firstIndex(of: " "), suffix.distance(from: suffix.startIndex, to: firstSpace) < 12 {
+            return "…" + String(suffix[suffix.index(after: firstSpace)...])
+        }
+        return "…" + suffix
     }
 
     private var borderColor: Color {
@@ -138,7 +173,7 @@ public final class HUDPanelController {
 
     public func showRecording(targetLabel: String) {
         hideWorkItem?.cancel()
-        state.resetLevels()
+        state.reset()
         state.targetLabel = targetLabel
         state.phase = .recording
         presentPanel()
@@ -151,14 +186,14 @@ public final class HUDPanelController {
         presentPanel()
     }
 
-    public func showDone(_ message: String, autoHideAfter: TimeInterval = 1.1) {
+    public func showDone(_ message: String, autoHideAfter: TimeInterval = 1.2) {
         hideWorkItem?.cancel()
         state.phase = .done(message)
         presentPanel()
         scheduleHide(after: autoHideAfter)
     }
 
-    public func showError(_ message: String, autoHideAfter: TimeInterval = 2.4) {
+    public func showError(_ message: String, autoHideAfter: TimeInterval = 2.6) {
         hideWorkItem?.cancel()
         state.phase = .error(message)
         presentPanel()
@@ -183,7 +218,7 @@ public final class HUDPanelController {
         let panel = ensurePanel()
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let visible = screen.visibleFrame
-            let size = CGSize(width: 340, height: 54)
+            let size = CGSize(width: 420, height: 58)
             let x = visible.midX - size.width / 2
             let y = visible.minY + 36
             panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
@@ -196,7 +231,7 @@ public final class HUDPanelController {
             return existing
         }
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 54),
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 58),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
