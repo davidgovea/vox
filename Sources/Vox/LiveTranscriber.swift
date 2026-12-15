@@ -22,10 +22,13 @@ public final class LiveTranscriber: @unchecked Sendable {
     }
 
     public func start(onPartial: @escaping @Sendable (String) -> Void) {
-        guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+        let auth = SFSpeechRecognizer.authorizationStatus()
+        guard auth == .authorized else {
+            VoxLog.info("LiveTranscriber skipped: auth=\(auth.rawValue)")
             return
         }
         guard let recognizer, recognizer.isAvailable else {
+            VoxLog.info("LiveTranscriber skipped: recognizer unavailable (nil=\(recognizer == nil))")
             return
         }
 
@@ -34,6 +37,7 @@ public final class LiveTranscriber: @unchecked Sendable {
 
         stopLocked()
         latestText = ""
+        VoxLog.info("LiveTranscriber starting (onDevice=\(recognizer.supportsOnDeviceRecognition))")
 
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
@@ -52,8 +56,12 @@ public final class LiveTranscriber: @unchecked Sendable {
                 self.lock.unlock()
                 onPartial(text)
             }
-            if error != nil {
-                // Normal on cancel/endAudio; ignore noise.
+            if let error {
+                let ns = error as NSError
+                // Ignore intentional cancellation (code 216 / 301)
+                if ns.code != 216 && ns.code != 301 {
+                    VoxLog.info("LiveTranscriber error: domain=\(ns.domain) code=\(ns.code) \(ns.localizedDescription)")
+                }
             }
         }
     }

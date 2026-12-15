@@ -94,7 +94,6 @@ public final class AudioRecorder: @unchecked Sendable {
                 let rms = Self.computeRMS(buffer: buffer)
                 levelCallback(rms)
             }
-            bufferCallback?(buffer)
 
             let ratio = targetFormat.sampleRate / inputFormat.sampleRate
             let outCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
@@ -115,6 +114,7 @@ public final class AudioRecorder: @unchecked Sendable {
             }
 
             guard status != .error, converted.frameLength > 0 else { return }
+            bufferCallback?(converted)
             writeLock.lock()
             defer { writeLock.unlock() }
             try? audioFile.write(from: converted)
@@ -191,9 +191,9 @@ public final class AudioRecorder: @unchecked Sendable {
 
         let rms = sqrt(sum / Float(frames))
         guard rms > 1e-6 else { return 0 }
-        // Log dBFS mapping: -52 dB (quiet room) -> 0.0, -10 dB (loud speech) -> 1.0
+        // Sensitive dBFS mapping tuned for clean studio/USB mics (-58 dB floor -> -26 dB peak)
         let db = 20.0 * log10(rms)
-        let normalized = (db + 52.0) / 42.0
-        return min(1.0, max(0.0, normalized))
+        let normalized = min(1.0, max(0.0, (db + 58.0) / 32.0))
+        return powf(normalized, 0.8)
     }
 }
