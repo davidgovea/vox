@@ -10,6 +10,7 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenuItem: NSMenuItem?
     private var config: VoxConfig = .default
     private var hotkeyMonitor: HotkeyMonitor?
+    private var permissionPollTimer: Timer?
     private let recorder = AudioRecorder()
     private let hud = HUDPanelController()
     private var asrClient: ASRClient?
@@ -34,6 +35,7 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        permissionPollTimer?.invalidate()
         hotkeyMonitor?.stop()
         asrClient?.shutdown()
     }
@@ -121,11 +123,31 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if monitor.start() {
+            permissionPollTimer?.invalidate()
+            permissionPollTimer = nil
             self.hotkeyMonitor = monitor
             statusMenuItem?.title = "Ready · Hold \(hotkeyDisplayName())"
         } else {
-            statusMenuItem?.title = "Enable Accessibility & Relaunch"
+            statusMenuItem?.title = "Waiting for Accessibility permission…"
             hud.showError("Enable Accessibility for Vox", autoHideAfter: 4.0)
+            startPermissionPolling()
+        }
+    }
+
+    private func startPermissionPolling() {
+        permissionPollTimer?.invalidate()
+        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if AXIsProcessTrusted() {
+                    self.permissionPollTimer?.invalidate()
+                    self.permissionPollTimer = nil
+                    self.startHotkeyMonitor()
+                    if self.hotkeyMonitor != nil {
+                        self.hud.showDone("Vox Ready · Hold \(self.hotkeyDisplayName())")
+                    }
+                }
+            }
         }
     }
 
@@ -232,7 +254,14 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openConfig() {
         _ = VoxConfig.loadOrCreate()
-        NSWorkspace.shared.open(VoxConfig.defaultConfigURL)
+        let configURL = VoxConfig.defaultConfigURL
+        let zedURL = URL(fileURLWithPath: "/Applications/Zed.app")
+        if FileManager.default.fileExists(atPath: zedURL.path) {
+            let openConfig = NSWorkspace.OpenConfiguration()
+            NSWorkspace.shared.open([configURL], withApplicationAt: zedURL, configuration: openConfig)
+        } else {
+            NSWorkspace.shared.open(configURL)
+        }
     }
 
     @objc private func reloadConfig() {
