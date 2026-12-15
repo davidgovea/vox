@@ -1,0 +1,11 @@
+[project]
+name = "vox-asr-worker"
+version = "0.1.0"
+description = "Persistent low-latency local MLX ASR worker for Vox"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx-audio>=0.2.0",
+    "parakeet-mlx>=0.4.0",
+    "soundfile>=0.12.1",
+    "numpy>=1.26.0",
+]
