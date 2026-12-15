@@ -108,7 +108,6 @@ public final class HotkeyMonitor: @unchecked Sendable {
             }
 
             guard type == .flagsChanged else { return }
-            VoxLog.info("flagsChanged keyCode=\(keyCode) flags=\(flags.rawValue) watchedKey=\(self.config.key.rawValue)")
 
             let isWatchedKey: Bool
             switch self.config.key {
