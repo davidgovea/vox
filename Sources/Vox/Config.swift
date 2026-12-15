@@ -10,6 +10,7 @@ public struct VoxConfig: Codable, Sendable, Equatable {
     public var clipsDirectory: String
     public var audioFormat: AudioFormat
     public var livePreview: LivePreviewMode?
+    public var muteAudioWhileRecording: Bool?
     public var hotkey: HotkeyConfig
     public var asr: ASRConfig
     public var rules: [TargetRule]
@@ -30,7 +31,7 @@ public struct VoxConfig: Codable, Sendable, Equatable {
         public var key: Key
         public var holdThresholdMs: Int
 
-        public init(key: Key = .rightOption, holdThresholdMs: Int = 150) {
+        public init(key: Key = .rightOption, holdThresholdMs: Int = 70) {
             self.key = key
             self.holdThresholdMs = holdThresholdMs
         }
@@ -44,7 +45,7 @@ public struct VoxConfig: Codable, Sendable, Equatable {
         public var uvPath: String?
 
         public init(
-            model: String = "mlx-community/parakeet-tdt-0.6b-v3",
+            model: String = "UsefulSensors/moonshine-base",
             idleUnloadSeconds: Int = 1800,
             prewarmOnKeyDown: Bool = true,
             workerDir: String? = nil,
@@ -127,9 +128,10 @@ public struct VoxConfig: Codable, Sendable, Equatable {
             clipsDirectory: "~/.local/share/vox/clips",
             audioFormat: .wav,
             livePreview: .local,
-            hotkey: HotkeyConfig(key: .rightOption, holdThresholdMs: 150),
+            muteAudioWhileRecording: true,
+            hotkey: HotkeyConfig(key: .rightOption, holdThresholdMs: 70),
             asr: ASRConfig(
-                model: "mlx-community/parakeet-tdt-0.6b-v3",
+                model: "UsefulSensors/moonshine-base",
                 idleUnloadSeconds: 1800,
                 prewarmOnKeyDown: true,
                 workerDir: nil,

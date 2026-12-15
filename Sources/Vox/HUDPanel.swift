@@ -171,6 +171,11 @@ public final class HUDPanelController {
 
     public init() {}
 
+    /// Pre-creates the panel at app launch so the first hotkey press has zero window-creation lag.
+    public func prepare() {
+        _ = ensurePanel()
+    }
+
     public func showRecording(targetLabel: String) {
         hideWorkItem?.cancel()
         state.reset()

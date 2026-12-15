@@ -85,32 +85,36 @@ public enum TargetRouter {
     }
 
     @MainActor
-    public static func captureFrontmostContext() -> TargetContext {
+    public static func captureFrontmostAppOnly() -> TargetContext {
         let app = NSWorkspace.shared.frontmostApplication
-        let bundleId = app?.bundleIdentifier
-        let appName = app?.localizedName
-        let windowTitle = focusedWindowTitle(for: app?.processIdentifier)
-
-        var herdrAgent: String?
-        var herdrPaneId: String?
-        var herdrCwd: String?
-
-        if bundleId == "com.mitchellh.ghostty" {
-            if let pane = HerdrClient.focusedPane() {
-                herdrAgent = pane.agent
-                herdrPaneId = pane.paneId
-                herdrCwd = pane.cwd
-            }
-        }
-
         return TargetContext(
-            bundleId: bundleId,
-            appName: appName,
-            windowTitle: windowTitle,
-            herdrAgent: herdrAgent,
-            herdrPaneId: herdrPaneId,
-            herdrCwd: herdrCwd
+            bundleId: app?.bundleIdentifier,
+            appName: app?.localizedName,
+            windowTitle: focusedWindowTitle(for: app?.processIdentifier),
+            herdrAgent: nil,
+            herdrPaneId: nil,
+            herdrCwd: nil
         )
+    }
+
+    public static func enrichWithHerdr(_ base: TargetContext) -> TargetContext {
+        guard base.bundleId == "com.mitchellh.ghostty",
+              let pane = HerdrClient.focusedPane() else {
+            return base
+        }
+        return TargetContext(
+            bundleId: base.bundleId,
+            appName: base.appName,
+            windowTitle: base.windowTitle,
+            herdrAgent: pane.agent,
+            herdrPaneId: pane.paneId,
+            herdrCwd: pane.cwd
+        )
+    }
+
+    @MainActor
+    public static func captureFrontmostContext() -> TargetContext {
+        enrichWithHerdr(captureFrontmostAppOnly())
     }
 
     private static func focusedWindowTitle(for pid: pid_t?) -> String? {

@@ -15,10 +15,12 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionPollTimer: Timer?
     private let recorder = AudioRecorder()
     private let liveTranscriber = LiveTranscriber()
+    private let audioMuter = SystemAudioMuter()
     private let history = HistoryStore()
     private let hud = HUDPanelController()
     private var asrClient: ASRClient?
     private var activeTarget: ResolvedTarget?
+    private var sessionToken: UUID?
 
     static func main() {
         let app = NSApplication.shared
@@ -34,12 +36,14 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         asrClient = ASRClient(config: config.asr)
 
         setupMenuBar()
+        hud.prepare()
         setupRecorder()
         requestPermissionsIfNeeded()
         startHotkeyMonitor()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        audioMuter.restore()
         permissionPollTimer?.invalidate()
         hotkeyMonitor?.stop()
         asrClient?.shutdown()
@@ -263,15 +267,23 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func beginDictation() {
-        let context = TargetRouter.captureFrontmostContext()
-        let target = TargetRouter.resolve(context: context, config: config)
-        self.activeTarget = target
+        let token = UUID()
+        self.sessionToken = token
 
-        // Pre-warm local MLX ASR in parallel while user speaks — ONLY when text transcription is needed.
-        if target.needsASR {
-            asrClient?.prewarm()
+        // 1. Capture frontmost app instantaneously (<1ms) and show HUD immediately — no waiting on herdr or audio init.
+        let baseContext = TargetRouter.captureFrontmostAppOnly()
+        let initialTarget = TargetRouter.resolve(context: baseContext, config: config)
+        self.activeTarget = initialTarget
+
+        let initialLabel = (baseContext.bundleId == "com.mitchellh.ghostty") ? "Ghostty…" : initialTarget.label
+        hud.showRecording(targetLabel: initialLabel)
+
+        // 2. Mute system output audio while recording so music/podcasts don't bleed into the mic.
+        if config.muteAudioWhileRecording ?? true {
+            audioMuter.muteIfNeeded()
         }
 
+        // 3. Start recording + live preview immediately.
         let previewMode = config.livePreview ?? .local
         liveTranscriber.start(mode: previewMode, asrClient: asrClient) { [weak self] partial in
             Task { @MainActor in
@@ -281,15 +293,38 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         do {
             _ = try recorder.start(clipsDirectory: config.expandedClipsURL, format: config.audioFormat)
-            hud.showRecording(targetLabel: target.label)
         } catch {
+            audioMuter.restore()
             _ = liveTranscriber.stop()
             self.activeTarget = nil
+            self.sessionToken = nil
             hud.showError("Mic error: \(error.localizedDescription)")
+            return
+        }
+
+        // 4. Resolve herdr pane asynchronously (~20ms) so the HUD never stalls on a subprocess.
+        if baseContext.bundleId == "com.mitchellh.ghostty" {
+            let currentConfig = self.config
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let enriched = TargetRouter.enrichWithHerdr(baseContext)
+                let resolved = TargetRouter.resolve(context: enriched, config: currentConfig)
+                await MainActor.run {
+                    guard let self, self.sessionToken == token else { return }
+                    self.activeTarget = resolved
+                    self.hud.state.targetLabel = resolved.label
+                    if resolved.needsASR {
+                        self.asrClient?.prewarm()
+                    }
+                }
+            }
+        } else if initialTarget.needsASR {
+            asrClient?.prewarm()
         }
     }
 
     private func cancelDictation() {
+        sessionToken = nil
+        audioMuter.restore()
         _ = liveTranscriber.stop()
         recorder.cancel()
         activeTarget = nil
@@ -297,6 +332,8 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func finishDictation() {
+        sessionToken = nil
+        audioMuter.restore()
         let livePreview = liveTranscriber.stop()
 
         guard let target = activeTarget else {
