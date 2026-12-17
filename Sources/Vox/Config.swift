@@ -11,6 +11,9 @@ public struct VoxConfig: Codable, Sendable, Equatable {
     public var audioFormat: AudioFormat
     public var livePreview: LivePreviewMode?
     public var muteAudioWhileRecording: Bool?
+    public var rawAudioSendingEnabled: Bool?
+    public var annotateRawAudioWithTranscript: Bool?
+    public var transcriptionTag: TranscriptionTagConfig?
     public var hotkey: HotkeyConfig
     public var asr: ASRConfig
     public var rules: [TargetRule]
@@ -30,15 +33,35 @@ public struct VoxConfig: Codable, Sendable, Equatable {
 
         public var key: Key
         public var holdThresholdMs: Int
+        public var doubleTapSticky: Bool?
+        public var doubleTapWindowMs: Int?
 
-        public init(key: Key = .rightOption, holdThresholdMs: Int = 70) {
+        public init(
+            key: Key = .rightOption,
+            holdThresholdMs: Int = 70,
+            doubleTapSticky: Bool? = true,
+            doubleTapWindowMs: Int? = 350
+        ) {
             self.key = key
             self.holdThresholdMs = holdThresholdMs
+            self.doubleTapSticky = doubleTapSticky
+            self.doubleTapWindowMs = doubleTapWindowMs
+        }
+
+        public var isDoubleTapStickyEnabled: Bool {
+            doubleTapSticky ?? true
+        }
+
+        public var effectiveDoubleTapWindowMs: Int {
+            max(150, doubleTapWindowMs ?? 350)
         }
     }
 
     public struct ASRConfig: Codable, Sendable, Equatable {
+        public static let defaultRepairModel = "mlx-community/parakeet-tdt-0.6b-v3"
+
         public var model: String
+        public var repairModel: String?
         public var idleUnloadSeconds: Int
         public var prewarmOnKeyDown: Bool
         public var workerDir: String?
@@ -46,16 +69,25 @@ public struct VoxConfig: Codable, Sendable, Equatable {
 
         public init(
             model: String = "UsefulSensors/moonshine-base",
+            repairModel: String? = ASRConfig.defaultRepairModel,
             idleUnloadSeconds: Int = 1800,
             prewarmOnKeyDown: Bool = true,
             workerDir: String? = nil,
             uvPath: String? = nil
         ) {
             self.model = model
+            self.repairModel = repairModel
             self.idleUnloadSeconds = idleUnloadSeconds
             self.prewarmOnKeyDown = prewarmOnKeyDown
             self.workerDir = workerDir
             self.uvPath = uvPath
+        }
+
+        public var effectiveRepairModel: String {
+            if let repairModel, !repairModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return repairModel
+            }
+            return Self.defaultRepairModel
         }
     }
 
@@ -90,17 +122,45 @@ public struct VoxConfig: Codable, Sendable, Equatable {
         public var template: String?
         public var command: [String]?
         public var autoSubmit: Bool?
+        public var includeTranscriptionTag: Bool?
 
         public init(
             type: Kind,
             template: String? = nil,
             command: [String]? = nil,
-            autoSubmit: Bool? = nil
+            autoSubmit: Bool? = nil,
+            includeTranscriptionTag: Bool? = nil
         ) {
             self.type = type
             self.template = template
             self.command = command
             self.autoSubmit = autoSubmit
+            self.includeTranscriptionTag = includeTranscriptionTag
+        }
+    }
+
+    public struct TranscriptionTagConfig: Codable, Sendable, Equatable {
+        public static let defaultText = "[voice-transcribed; please interpret phonetic quirks generously]"
+
+        public static let defaultTargets: [TargetMatch] = [
+            TargetMatch(bundleId: "com.mitchellh.ghostty", herdrAgent: "*"),
+            TargetMatch(appNameContains: "Codex"),
+            TargetMatch(appNameContains: "Claude"),
+            TargetMatch(appNameContains: "Antigravity"),
+        ]
+
+        public var enabled: Bool
+        public var text: String
+        public var targets: [TargetMatch]?
+
+        public init(
+            enabled: Bool = true,
+            text: String = TranscriptionTagConfig.defaultText,
+            targets: [TargetMatch]? = nil
+        ) {
+            self.enabled = enabled
+            self.text = text
+            self.targets = targets
         }
     }
 
@@ -129,9 +189,13 @@ public struct VoxConfig: Codable, Sendable, Equatable {
             audioFormat: .wav,
             livePreview: .local,
             muteAudioWhileRecording: true,
-            hotkey: HotkeyConfig(key: .rightOption, holdThresholdMs: 70),
+            rawAudioSendingEnabled: true,
+            annotateRawAudioWithTranscript: true,
+            transcriptionTag: TranscriptionTagConfig(),
+            hotkey: HotkeyConfig(key: .rightOption, holdThresholdMs: 70, doubleTapSticky: true, doubleTapWindowMs: 350),
             asr: ASRConfig(
                 model: "UsefulSensors/moonshine-base",
+                repairModel: ASRConfig.defaultRepairModel,
                 idleUnloadSeconds: 1800,
                 prewarmOnKeyDown: true,
                 workerDir: nil,
@@ -177,15 +241,86 @@ public struct VoxConfig: Codable, Sendable, Equatable {
         return path
     }
 
+    public var isRawAudioSendingEnabled: Bool {
+        rawAudioSendingEnabled ?? true
+    }
+
+    public var isAnnotateRawAudioWithTranscriptEnabled: Bool {
+        annotateRawAudioWithTranscript ?? true
+    }
+
+    public var isTranscriptionTagEnabled: Bool {
+        transcriptionTag?.enabled ?? true
+    }
+
+    public var effectiveTranscriptionTagText: String {
+        let trimmed = (transcriptionTag?.text ?? TranscriptionTagConfig.defaultText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed
+    }
+
+    public var effectiveTranscriptionTagTargets: [TargetMatch] {
+        transcriptionTag?.targets ?? TranscriptionTagConfig.defaultTargets
+    }
+
+    public static func stripJSONLineComments(_ data: Data) -> Data {
+        guard let text = String(data: data, encoding: .utf8) else { return data }
+        var out = ""
+        out.reserveCapacity(text.count)
+        var inString = false
+        var escaped = false
+        var inLineComment = false
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            let nextIdx = text.index(after: idx)
+            if inLineComment {
+                if ch == "\n" {
+                    inLineComment = false
+                    out.append(ch)
+                }
+                idx = nextIdx
+                continue
+            }
+            if inString {
+                out.append(ch)
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                idx = nextIdx
+                continue
+            }
+            if ch == "\"" {
+                inString = true
+                out.append(ch)
+                idx = nextIdx
+                continue
+            }
+            if ch == "/", nextIdx < text.endIndex, text[nextIdx] == "/" {
+                inLineComment = true
+                idx = text.index(after: nextIdx)
+                continue
+            }
+            out.append(ch)
+            idx = nextIdx
+        }
+        return Data(out.utf8)
+    }
+
     public static func loadOrCreate(at url: URL = defaultConfigURL) -> VoxConfig {
         let fm = FileManager.default
         if fm.fileExists(atPath: url.path) {
             do {
-                let data = try Data(contentsOf: url)
+                let raw = try Data(contentsOf: url)
+                let cleaned = stripJSONLineComments(raw)
                 let decoder = JSONDecoder()
-                return try decoder.decode(VoxConfig.self, from: data)
+                return try decoder.decode(VoxConfig.self, from: cleaned)
             } catch {
-                fputs("[vox] Failed to parse \(url.path): \(error). Using defaults.\n", stderr)
+                VoxLog.info("Failed to parse \(url.path): \(error). Using defaults.")
                 return .default
             }
         }

@@ -14,6 +14,7 @@ public final class HUDState: ObservableObject {
     @Published public var phase: Phase = .hidden
     @Published public var targetLabel: String = ""
     @Published public var liveText: String = ""
+    @Published public var isSticky: Bool = false
     @Published public var levels: [CGFloat] = Array(repeating: 0.12, count: 16)
 
     private var lastLevelPush: TimeInterval = 0
@@ -32,6 +33,7 @@ public final class HUDState: ObservableObject {
 
     public func reset() {
         liveText = ""
+        isSticky = false
         levels = Array(repeating: 0.12, count: 16)
     }
 }
@@ -114,7 +116,9 @@ private struct HUDPillView: View {
 
     private var titleText: String {
         switch state.phase {
-        case .recording: return state.targetLabel.isEmpty ? "Recording" : state.targetLabel
+        case .recording:
+            let base = state.targetLabel.isEmpty ? "Recording" : state.targetLabel
+            return state.isSticky ? "\(base) · Sticky" : base
         case .transcribing: return "Transcribing…"
         case .done(let msg): return msg
         case .error(let msg): return msg
@@ -128,7 +132,9 @@ private struct HUDPillView: View {
             if !state.liveText.isEmpty {
                 return slidingWindow(state.liveText, maxChars: 44)
             }
-            return "Release Option to send · Esc to cancel"
+            return state.isSticky
+                ? "Tap Option to send · Esc to cancel"
+                : "Release Option to send · Esc to cancel"
         case .transcribing:
             if !state.liveText.isEmpty {
                 return slidingWindow(state.liveText, maxChars: 52)
@@ -176,10 +182,11 @@ public final class HUDPanelController {
         _ = ensurePanel()
     }
 
-    public func showRecording(targetLabel: String) {
+    public func showRecording(targetLabel: String, sticky: Bool = false) {
         hideWorkItem?.cancel()
         state.reset()
         state.targetLabel = targetLabel
+        state.isSticky = sticky
         state.phase = .recording
         presentPanel()
     }

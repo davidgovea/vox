@@ -4,6 +4,14 @@ public struct ASRTranscriptionResult: Sendable {
     public let text: String
     public let elapsedMs: Int
     public let loadMs: Int
+    public let chunks: Int
+
+    public init(text: String, elapsedMs: Int, loadMs: Int, chunks: Int = 1) {
+        self.text = text
+        self.elapsedMs = elapsedMs
+        self.loadMs = loadMs
+        self.chunks = chunks
+    }
 }
 
 public enum ASRClientError: Error, LocalizedError {
@@ -61,14 +69,15 @@ public final class ASRClient: @unchecked Sendable {
         }
     }
 
-    public func transcribe(audioURL: URL) async throws -> ASRTranscriptionResult {
+    public func transcribe(audioURL: URL, modelOverride: String? = nil) async throws -> ASRTranscriptionResult {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
+                    let targetModel = modelOverride ?? self.config.model
                     let payload: [String: Any] = [
                         "cmd": "transcribe",
                         "path": audioURL.path,
-                        "model": self.config.model,
+                        "model": targetModel,
                         "idle_unload_seconds": self.config.idleUnloadSeconds,
                     ]
                     let response = try self.sendRequestSync(payload)
@@ -80,7 +89,8 @@ public final class ASRClient: @unchecked Sendable {
                     let text = (response["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     let elapsedMs = response["elapsed_ms"] as? Int ?? 0
                     let loadMs = response["load_ms"] as? Int ?? 0
-                    continuation.resume(returning: ASRTranscriptionResult(text: text, elapsedMs: elapsedMs, loadMs: loadMs))
+                    let chunks = response["chunks"] as? Int ?? 1
+                    continuation.resume(returning: ASRTranscriptionResult(text: text, elapsedMs: elapsedMs, loadMs: loadMs, chunks: chunks))
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -140,7 +150,12 @@ public final class ASRClient: @unchecked Sendable {
         stderrPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             if !data.isEmpty, let msg = String(data: data, encoding: .utf8) {
-                fputs("[vox-worker] \(msg)", stderr)
+                for rawLine in msg.components(separatedBy: .newlines) {
+                    let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Skip empty lines and carriage-return progress bars from HuggingFace downloads
+                    guard !line.isEmpty, !line.contains("\r") else { continue }
+                    VoxLog.info("[vox-worker] \(line)")
+                }
             }
         }
 
@@ -155,24 +170,43 @@ public final class ASRClient: @unchecked Sendable {
         self.stdoutHandle = stdoutPipe.fileHandleForReading
     }
 
-    private func sendRequestSync(_ payload: [String: Any]) throws -> [String: Any] {
-        try ensureRunning()
-        guard let stdinHandle, let stdoutHandle else {
-            throw ASRClientError.processStartFailed("Worker pipes unavailable")
+    private func resetProcessState() {
+        if let proc = self.process, proc.isRunning {
+            proc.terminate()
         }
+        self.process = nil
+        self.stdinHandle = nil
+        self.stdoutHandle = nil
+        self.lineBuffer.removeAll()
+    }
 
-        var data = try JSONSerialization.data(withJSONObject: payload)
-        data.append(0x0A) // newline
-        try stdinHandle.write(contentsOf: data)
+    private func sendRequestSync(_ payload: [String: Any], allowRetry: Bool = true) throws -> [String: Any] {
+        do {
+            try ensureRunning()
+            guard let stdinHandle, let stdoutHandle else {
+                throw ASRClientError.processStartFailed("Worker pipes unavailable")
+            }
 
-        let lineData = try readLineSync(from: stdoutHandle)
-        guard
-            let obj = try JSONSerialization.jsonObject(with: lineData) as? [String: Any]
-        else {
-            let raw = String(data: lineData, encoding: .utf8) ?? "<binary>"
-            throw ASRClientError.invalidResponse(raw)
+            var data = try JSONSerialization.data(withJSONObject: payload)
+            data.append(0x0A) // newline
+            try stdinHandle.write(contentsOf: data)
+
+            let lineData = try readLineSync(from: stdoutHandle)
+            guard
+                let obj = try JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+            else {
+                let raw = String(data: lineData, encoding: .utf8) ?? "<binary>"
+                throw ASRClientError.invalidResponse(raw)
+            }
+            return obj
+        } catch {
+            if allowRetry {
+                VoxLog.info("ASR worker request failed (\(error.localizedDescription)); restarting worker and retrying once")
+                resetProcessState()
+                return try sendRequestSync(payload, allowRetry: false)
+            }
+            throw error
         }
-        return obj
     }
 
     private func readLineSync(from handle: FileHandle) throws -> Data {

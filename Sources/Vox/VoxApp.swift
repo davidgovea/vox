@@ -6,10 +6,26 @@ import Foundation
 @main
 @MainActor
 final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private struct LastPasteRecord {
+        let clipURL: URL
+        var pastedText: String
+        var transcriptText: String
+        let target: ResolvedTarget
+        let historyEntryId: UUID
+        let prependedTag: String?
+        let isRawAudioPath: Bool
+        let targetKey: TranscriptionTagTracker.TargetKey
+        var userTypedSincePaste: Bool
+    }
+
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
     private var recentSubmenu: NSMenu?
     private var livePreviewSubmenu: NSMenu?
+    private var rawAudioMenuItem: NSMenuItem?
+    private var annotateRawAudioMenuItem: NSMenuItem?
+    private var transcriptionTagMenuItem: NSMenuItem?
+    private var doubleTapStickyMenuItem: NSMenuItem?
     private var config: VoxConfig = .default
     private var hotkeyMonitor: HotkeyMonitor?
     private var permissionPollTimer: Timer?
@@ -17,10 +33,13 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let liveTranscriber = LiveTranscriber()
     private let audioMuter = SystemAudioMuter()
     private let history = HistoryStore()
+    private let transcriptionTagTracker = TranscriptionTagTracker()
     private let hud = HUDPanelController()
     private var asrClient: ASRClient?
     private var activeTarget: ResolvedTarget?
     private var sessionToken: UUID?
+    private var lastPaste: LastPasteRecord?
+    private var isRepairing = false
 
     static func main() {
         let app = NSApplication.shared
@@ -78,6 +97,44 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(previewItem)
         self.livePreviewSubmenu = previewMenu
 
+        let rawAudioItem = NSMenuItem(
+            title: "Send Raw Audio to Agents",
+            action: #selector(toggleRawAudioSending),
+            keyEquivalent: ""
+        )
+        rawAudioItem.state = config.isRawAudioSendingEnabled ? .on : .off
+        menu.addItem(rawAudioItem)
+        self.rawAudioMenuItem = rawAudioItem
+
+        let annotateRawAudioItem = NSMenuItem(
+            title: "Annotate Raw Audio with Transcript",
+            action: #selector(toggleAnnotateRawAudio),
+            keyEquivalent: ""
+        )
+        annotateRawAudioItem.state = config.isAnnotateRawAudioWithTranscriptEnabled ? .on : .off
+        menu.addItem(annotateRawAudioItem)
+        self.annotateRawAudioMenuItem = annotateRawAudioItem
+
+        let tagItem = NSMenuItem(
+            title: "Tag Voice Transcriptions for Agents",
+            action: #selector(toggleTranscriptionTag),
+            keyEquivalent: ""
+        )
+        tagItem.state = config.isTranscriptionTagEnabled ? .on : .off
+        menu.addItem(tagItem)
+        self.transcriptionTagMenuItem = tagItem
+
+        let stickyItem = NSMenuItem(
+            title: "Double-Tap Option for Sticky Dictation",
+            action: #selector(toggleDoubleTapSticky),
+            keyEquivalent: ""
+        )
+        stickyItem.state = config.hotkey.isDoubleTapStickyEnabled ? .on : .off
+        menu.addItem(stickyItem)
+        self.doubleTapStickyMenuItem = stickyItem
+
+        menu.addItem(withTitle: "Repair Last Dictation (⌥ + Right ⌃)", action: #selector(triggerRepairLastFromMenu), keyEquivalent: "")
+
         menu.addItem(.separator())
         menu.addItem(withTitle: "Open Config…", action: #selector(openConfig), keyEquivalent: ",")
         menu.addItem(withTitle: "Reload Config", action: #selector(reloadConfig), keyEquivalent: "r")
@@ -101,6 +158,10 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         rebuildRecentMenu()
         rebuildLivePreviewMenu()
+        rawAudioMenuItem?.state = config.isRawAudioSendingEnabled ? .on : .off
+        annotateRawAudioMenuItem?.state = config.isAnnotateRawAudioWithTranscriptEnabled ? .on : .off
+        transcriptionTagMenuItem?.state = config.isTranscriptionTagEnabled ? .on : .off
+        doubleTapStickyMenuItem?.state = config.hotkey.isDoubleTapStickyEnabled ? .on : .off
     }
 
     private func rebuildLivePreviewMenu() {
@@ -221,9 +282,9 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startHotkeyMonitor() {
         let monitor = HotkeyMonitor(config: config.hotkey)
-        monitor.onHoldStart = { [weak self] in
+        monitor.onHoldStart = { [weak self] sticky in
             Task { @MainActor in
-                self?.beginDictation()
+                self?.beginDictation(sticky: sticky)
             }
         }
         monitor.onHoldEnd = { [weak self] in
@@ -234,6 +295,23 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor.onCancel = { [weak self] in
             Task { @MainActor in
                 self?.cancelDictation()
+            }
+        }
+        monitor.onRepairLast = { [weak self] in
+            Task { @MainActor in
+                self?.repairLastDictation()
+            }
+        }
+        monitor.onSubmitKey = { [weak self] in
+            Task { @MainActor in
+                let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                self?.transcriptionTagTracker.handleSubmitKey(frontmostBundleId: bundleId)
+                self?.lastPaste?.userTypedSincePaste = true
+            }
+        }
+        monitor.onUserTyping = { [weak self] in
+            Task { @MainActor in
+                self?.lastPaste?.userTypedSincePaste = true
             }
         }
 
@@ -266,7 +344,7 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func beginDictation() {
+    private func beginDictation(sticky: Bool = false) {
         let token = UUID()
         self.sessionToken = token
 
@@ -275,8 +353,9 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let initialTarget = TargetRouter.resolve(context: baseContext, config: config)
         self.activeTarget = initialTarget
 
-        let initialLabel = (baseContext.bundleId == "com.mitchellh.ghostty") ? "Ghostty…" : initialTarget.label
-        hud.showRecording(targetLabel: initialLabel)
+        let needsHerdrLookup = TargetRouter.needsHerdrLookup(for: baseContext, config: config)
+        let initialLabel = needsHerdrLookup ? "Ghostty…" : initialTarget.label
+        hud.showRecording(targetLabel: initialLabel, sticky: sticky)
 
         // 2. Mute system output audio while recording so music/podcasts don't bleed into the mic.
         if config.muteAudioWhileRecording ?? true {
@@ -303,7 +382,7 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // 4. Resolve herdr pane asynchronously (~20ms) so the HUD never stalls on a subprocess.
-        if baseContext.bundleId == "com.mitchellh.ghostty" {
+        if needsHerdrLookup {
             let currentConfig = self.config
             Task.detached(priority: .userInitiated) { [weak self] in
                 let enriched = TargetRouter.enrichWithHerdr(baseContext)
@@ -312,12 +391,12 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let self, self.sessionToken == token else { return }
                     self.activeTarget = resolved
                     self.hud.state.targetLabel = resolved.label
-                    if resolved.needsASR {
+                    if TargetRouter.shouldPrewarmASR(for: resolved, config: currentConfig) {
                         self.asrClient?.prewarm()
                     }
                 }
             }
-        } else if initialTarget.needsASR {
+        } else if TargetRouter.shouldPrewarmASR(for: initialTarget, config: config) {
             asrClient?.prewarm()
         }
     }
@@ -360,15 +439,90 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         switch target.action.type {
         case .audioPath:
-            let rendered = Injector.renderTemplate(target.action.template, path: clipURL.path)
-            Injector.pasteText(rendered, autoSubmit: target.action.autoSubmit ?? false)
-            history.add(targetLabel: target.label, clipPath: clipURL.path, transcript: livePreview)
-            hud.showDone("Attached · \(target.label)")
+            let autoSubmit = target.action.autoSubmit ?? false
+            if config.isAnnotateRawAudioWithTranscriptEnabled, let asrClient {
+                hud.showTranscribing(targetLabel: target.label)
+                let entry = history.add(targetLabel: target.label, clipPath: clipURL.path, transcript: livePreview)
+                Task {
+                    do {
+                        let result = try await asrClient.transcribe(audioURL: clipURL)
+                        await MainActor.run {
+                            VoxLog.info("Audio+transcript done: clip=\(clipURL.lastPathComponent) dur=\(String(format: "%.1f", duration))s chars=\(result.text.count) elapsed=\(result.elapsedMs)ms")
+                            if !result.text.isEmpty {
+                                self.history.updateTranscript(id: entry.id, transcript: result.text)
+                            }
+                            let rendered = Injector.renderTemplate(
+                                target.action.template,
+                                path: clipURL.path,
+                                transcript: result.text
+                            )
+                            Injector.pasteText(rendered, autoSubmit: autoSubmit)
+                            if !autoSubmit {
+                                self.lastPaste = LastPasteRecord(
+                                    clipURL: clipURL,
+                                    pastedText: rendered,
+                                    transcriptText: result.text,
+                                    target: target,
+                                    historyEntryId: entry.id,
+                                    prependedTag: nil,
+                                    isRawAudioPath: true,
+                                    targetKey: TranscriptionTagTracker.TargetKey(context: target.context),
+                                    userTypedSincePaste: false
+                                )
+                            } else {
+                                self.lastPaste = nil
+                            }
+                            self.hud.showDone("Attached · \(result.elapsedMs)ms")
+                        }
+                    } catch {
+                        await MainActor.run {
+                            VoxLog.info("Audio+transcript fallback (ASR error): clip=\(clipURL.lastPathComponent) err=\(error.localizedDescription)")
+                            let rendered = Injector.renderTemplate(target.action.template, path: clipURL.path)
+                            Injector.pasteText(rendered, autoSubmit: autoSubmit)
+                            self.hud.showDone("Attached · \(target.label)")
+                        }
+                    }
+                }
+            } else {
+                let rendered = Injector.renderTemplate(target.action.template, path: clipURL.path)
+                Injector.pasteText(rendered, autoSubmit: autoSubmit)
+                history.add(targetLabel: target.label, clipPath: clipURL.path, transcript: livePreview)
+                hud.showDone("Attached · \(target.label)")
+            }
 
         case .audioFilePaste:
-            Injector.pasteAudioFile(clipURL, autoSubmit: target.action.autoSubmit ?? false)
-            history.add(targetLabel: target.label, clipPath: clipURL.path, transcript: livePreview)
-            hud.showDone("Attached · \(target.label)")
+            let autoSubmit = target.action.autoSubmit ?? false
+            if config.isAnnotateRawAudioWithTranscriptEnabled, let asrClient {
+                hud.showTranscribing(targetLabel: target.label)
+                let entry = history.add(targetLabel: target.label, clipPath: clipURL.path, transcript: livePreview)
+                Task {
+                    do {
+                        let result = try await asrClient.transcribe(audioURL: clipURL)
+                        await MainActor.run {
+                            VoxLog.info("AudioFile+transcript done: clip=\(clipURL.lastPathComponent) dur=\(String(format: "%.1f", duration))s chars=\(result.text.count) elapsed=\(result.elapsedMs)ms")
+                            if !result.text.isEmpty {
+                                self.history.updateTranscript(id: entry.id, transcript: result.text)
+                            }
+                            if let annotation = Injector.formatRawAudioTranscriptAnnotation(result.text) {
+                                Injector.pasteAudioFileAndText(clipURL, text: annotation, autoSubmit: autoSubmit)
+                            } else {
+                                Injector.pasteAudioFile(clipURL, autoSubmit: autoSubmit)
+                            }
+                            self.hud.showDone("Attached · \(result.elapsedMs)ms")
+                        }
+                    } catch {
+                        await MainActor.run {
+                            VoxLog.info("AudioFile+transcript fallback (ASR error): clip=\(clipURL.lastPathComponent) err=\(error.localizedDescription)")
+                            Injector.pasteAudioFile(clipURL, autoSubmit: autoSubmit)
+                            self.hud.showDone("Attached · \(target.label)")
+                        }
+                    }
+                }
+            } else {
+                Injector.pasteAudioFile(clipURL, autoSubmit: autoSubmit)
+                history.add(targetLabel: target.label, clipPath: clipURL.path, transcript: livePreview)
+                hud.showDone("Attached · \(target.label)")
+            }
 
         case .command:
             if let cmd = target.action.command, !cmd.isEmpty {
@@ -391,21 +545,177 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 do {
                     let result = try await asrClient.transcribe(audioURL: clipURL)
                     await MainActor.run {
+                        VoxLog.info("Transcribe done: clip=\(clipURL.lastPathComponent) dur=\(String(format: "%.1f", duration))s chunks=\(result.chunks) chars=\(result.text.count) elapsed=\(result.elapsedMs)ms")
                         if result.text.isEmpty {
-                            self.hud.showDone("No speech detected")
+                            self.hud.showDone("No speech detected · clip saved")
                         } else {
                             self.history.updateTranscript(id: entry.id, transcript: result.text)
-                            Injector.pasteText(result.text, autoSubmit: autoSubmit)
-                            self.hud.showDone("Pasted · \(result.elapsedMs)ms")
+                            let textToPaste = self.transcriptionTagTracker.prepareText(
+                                result.text,
+                                target: target,
+                                config: self.config,
+                                autoSubmit: autoSubmit
+                            )
+                            let tag = self.config.effectiveTranscriptionTagText
+                            let prependedTag = (!tag.isEmpty && textToPaste.hasPrefix("\(tag) ") && !result.text.hasPrefix("\(tag) "))
+                                ? tag
+                                : nil
+                            let insertedText = FocusedFieldReader.isTerminal(target.context)
+                                ? Injector.sanitizeForTerminalTyping(textToPaste)
+                                : textToPaste
+                            Injector.insertText(insertedText, context: target.context, autoSubmit: autoSubmit)
+                            if !autoSubmit {
+                                self.lastPaste = LastPasteRecord(
+                                    clipURL: clipURL,
+                                    pastedText: insertedText,
+                                    transcriptText: result.text,
+                                    target: target,
+                                    historyEntryId: entry.id,
+                                    prependedTag: prependedTag,
+                                    isRawAudioPath: false,
+                                    targetKey: TranscriptionTagTracker.TargetKey(context: target.context),
+                                    userTypedSincePaste: false
+                                )
+                            } else {
+                                self.lastPaste = nil
+                            }
+                            let doneVerb = FocusedFieldReader.isTerminal(target.context) ? "Typed" : "Pasted"
+                            self.hud.showDone("\(doneVerb) · \(result.elapsedMs)ms")
                         }
                     }
                 } catch {
                     await MainActor.run {
+                        VoxLog.info("Transcribe error: clip=\(clipURL.lastPathComponent) err=\(error.localizedDescription)")
                         self.hud.showError(error.localizedDescription, autoHideAfter: 3.5)
                     }
                 }
             }
         }
+    }
+
+    private func repairLastDictation() {
+        guard !isRepairing else { return }
+        guard let record = lastPaste, FileManager.default.fileExists(atPath: record.clipURL.path) else {
+            hud.showError("Nothing to repair", autoHideAfter: 1.8)
+            return
+        }
+        guard let asrClient else {
+            hud.showError("ASR client unavailable")
+            return
+        }
+
+        isRepairing = true
+        let repairModel = config.asr.effectiveRepairModel
+        let repairLabel = shortModelName(repairModel)
+        hud.showTranscribing(targetLabel: "Repairing · \(repairLabel)")
+
+        let primaryModel = config.asr.model
+
+        Task {
+            defer {
+                Task { @MainActor in
+                    self.isRepairing = false
+                }
+            }
+            do {
+                let result = try await asrClient.transcribe(audioURL: record.clipURL, modelOverride: repairModel)
+
+                let postContextBase = await MainActor.run {
+                    TargetRouter.captureFrontmostAppOnly()
+                }
+                let currentContext: TargetContext
+                if postContextBase.bundleId == "com.mitchellh.ghostty" {
+                    currentContext = await Task.detached(priority: .userInitiated) {
+                        TargetRouter.enrichWithHerdr(postContextBase)
+                    }.value
+                } else {
+                    currentContext = postContextBase
+                }
+
+                await MainActor.run {
+                    VoxLog.info("Repair done (\(repairModel)): clip=\(record.clipURL.lastPathComponent) chars=\(result.text.count) elapsed=\(result.elapsedMs)ms load=\(result.loadMs)ms")
+                    guard !result.text.isEmpty else {
+                        self.hud.showDone("Repair returned empty")
+                        return
+                    }
+
+                    let repairedPastedText: String
+                    if record.isRawAudioPath {
+                        repairedPastedText = Injector.renderTemplate(
+                            record.target.action.template,
+                            path: record.clipURL.path,
+                            transcript: result.text
+                        )
+                    } else if let tag = record.prependedTag {
+                        repairedPastedText = "\(tag) \(result.text)"
+                    } else {
+                        repairedPastedText = result.text
+                    }
+
+                    self.history.updateTranscript(id: record.historyEntryId, transcript: result.text)
+
+                    if repairedPastedText == record.pastedText {
+                        self.hud.showDone("Already matches · \(repairLabel)")
+                        return
+                    }
+
+                    let currentKey = TranscriptionTagTracker.TargetKey(context: currentContext)
+                    let sameTarget = (currentKey == record.targetKey)
+                    let latestRecord = self.lastPaste
+                    let untouched = (latestRecord?.clipURL == record.clipURL) && !(latestRecord?.userTypedSincePaste ?? true)
+
+                    let canReplaceInPlace: Bool
+                    if !sameTarget || !untouched {
+                        canReplaceInPlace = false
+                    } else if let fieldText = FocusedFieldReader.readFocusedText(for: currentContext) {
+                        canReplaceInPlace = fieldText.hasSuffix(record.pastedText)
+                    } else {
+                        // Terminal / AX-unreadable field: safe because same pane/window and zero keystrokes since paste.
+                        canReplaceInPlace = true
+                    }
+
+                    if canReplaceInPlace {
+                        let useTyped = !record.isRawAudioPath && FocusedFieldReader.isTerminal(currentContext)
+                        let finalReplacement = useTyped
+                            ? Injector.sanitizeForTerminalTyping(repairedPastedText)
+                            : repairedPastedText
+                        Injector.replaceTrailingText(
+                            deleteCount: record.pastedText.count,
+                            with: finalReplacement,
+                            context: currentContext,
+                            useTypedInsertion: useTyped
+                        )
+                        self.lastPaste?.pastedText = finalReplacement
+                        self.lastPaste?.transcriptText = result.text
+                        self.lastPaste?.userTypedSincePaste = false
+                        self.hud.showDone("Repaired · \(repairLabel) · \(result.elapsedMs)ms")
+                    } else {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(repairedPastedText, forType: .string)
+                        self.hud.showDone("Repaired (copied · input changed)", autoHideAfter: 2.0)
+                    }
+                }
+
+                // Swap back to the lightweight primary model in the background so RAM returns to normal.
+                if repairModel != primaryModel {
+                    asrClient.prewarm()
+                }
+            } catch {
+                await MainActor.run {
+                    VoxLog.info("Repair error: clip=\(record.clipURL.lastPathComponent) err=\(error.localizedDescription)")
+                    self.hud.showError("Repair failed: \(error.localizedDescription)", autoHideAfter: 3.0)
+                }
+            }
+        }
+    }
+
+    private func shortModelName(_ model: String) -> String {
+        let last = model.split(separator: "/").last.map(String.init) ?? model
+        if last.localizedCaseInsensitiveContains("parakeet") { return "Parakeet" }
+        if last.localizedCaseInsensitiveContains("qwen3-asr") { return "Qwen3-ASR" }
+        if last.localizedCaseInsensitiveContains("moonshine") { return "Moonshine" }
+        if last.localizedCaseInsensitiveContains("whisper") { return "Whisper" }
+        return last
     }
 
     private func hotkeyDisplayName() -> String {
@@ -460,6 +770,48 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
+    @objc private func toggleRawAudioSending() {
+        let next = !config.isRawAudioSendingEnabled
+        config.rawAudioSendingEnabled = next
+        config.save()
+        rawAudioMenuItem?.state = next ? .on : .off
+        hud.showDone(next ? "Raw Audio to Agents: On" : "Raw Audio: Off (Always Transcribe)")
+    }
+
+    @objc private func toggleAnnotateRawAudio() {
+        let next = !config.isAnnotateRawAudioWithTranscriptEnabled
+        config.annotateRawAudioWithTranscript = next
+        config.save()
+        annotateRawAudioMenuItem?.state = next ? .on : .off
+        hud.showDone(next ? "Raw Audio Transcript Annotation: On" : "Raw Audio Transcript Annotation: Off")
+    }
+
+    @objc private func toggleTranscriptionTag() {
+        let next = !config.isTranscriptionTagEnabled
+        var tagConfig = config.transcriptionTag ?? VoxConfig.TranscriptionTagConfig()
+        tagConfig.enabled = next
+        config.transcriptionTag = tagConfig
+        config.save()
+        if !next {
+            transcriptionTagTracker.reset()
+        }
+        transcriptionTagMenuItem?.state = next ? .on : .off
+        hud.showDone(next ? "Voice Tag for Agents: On" : "Voice Tag for Agents: Off")
+    }
+
+    @objc private func toggleDoubleTapSticky() {
+        let next = !config.hotkey.isDoubleTapStickyEnabled
+        config.hotkey.doubleTapSticky = next
+        config.save()
+        hotkeyMonitor?.updateConfig(config.hotkey)
+        doubleTapStickyMenuItem?.state = next ? .on : .off
+        hud.showDone(next ? "Double-Tap Sticky: On" : "Double-Tap Sticky: Off")
+    }
+
+    @objc private func triggerRepairLastFromMenu() {
+        repairLastDictation()
+    }
+
     @objc private func selectLivePreviewMode(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let mode = VoxConfig.LivePreviewMode(rawValue: raw) else { return }
@@ -488,6 +840,10 @@ final class VoxAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         config = VoxConfig.loadOrCreate()
         hotkeyMonitor?.updateConfig(config.hotkey)
         asrClient?.updateConfig(config.asr)
+        transcriptionTagTracker.reset()
+        annotateRawAudioMenuItem?.state = config.isAnnotateRawAudioWithTranscriptEnabled ? .on : .off
+        transcriptionTagMenuItem?.state = config.isTranscriptionTagEnabled ? .on : .off
+        doubleTapStickyMenuItem?.state = config.hotkey.isDoubleTapStickyEnabled ? .on : .off
         statusMenuItem?.title = "Ready · Hold \(hotkeyDisplayName())"
         hud.showDone("Config reloaded")
     }

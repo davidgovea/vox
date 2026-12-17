@@ -39,7 +39,11 @@ public struct ResolvedTarget: Sendable, Equatable {
 
 public enum TargetRouter {
     public static func resolve(context: TargetContext, config: VoxConfig) -> ResolvedTarget {
+        let allowRawAudio = config.isRawAudioSendingEnabled
         for rule in config.rules {
+            if !allowRawAudio && (rule.action.type == .audioPath || rule.action.type == .audioFilePaste) {
+                continue
+            }
             if matches(rule.match, context: context) {
                 return ResolvedTarget(
                     ruleId: rule.id,
@@ -71,7 +75,10 @@ public enum TargetRouter {
             }
         }
         if let expectedAgent = match.herdrAgent {
-            guard context.herdrAgent?.lowercased() == expectedAgent.lowercased() else {
+            guard let actualAgent = context.herdrAgent, !actualAgent.isEmpty else {
+                return false
+            }
+            if expectedAgent != "*" && actualAgent.lowercased() != expectedAgent.lowercased() {
                 return false
             }
         }
@@ -82,6 +89,50 @@ public enum TargetRouter {
             }
         }
         return true
+    }
+
+    public static func shouldIncludeTranscriptionTag(for target: ResolvedTarget, config: VoxConfig) -> Bool {
+        guard target.action.type == .transcribe else { return false }
+        guard config.isTranscriptionTagEnabled else { return false }
+        guard !config.effectiveTranscriptionTagText.isEmpty else { return false }
+
+        if let explicit = target.action.includeTranscriptionTag {
+            return explicit
+        }
+
+        return config.effectiveTranscriptionTagTargets.contains { matches($0, context: target.context) }
+    }
+
+    public static func needsHerdrLookup(for baseContext: TargetContext, config: VoxConfig) -> Bool {
+        guard baseContext.bundleId == "com.mitchellh.ghostty" else { return false }
+
+        let neededForRouting = config.rules.contains { rule in
+            guard rule.match.herdrAgent != nil else { return false }
+            if !config.isRawAudioSendingEnabled && (rule.action.type == .audioPath || rule.action.type == .audioFilePaste) {
+                return false
+            }
+            return true
+        }
+        if neededForRouting {
+            return true
+        }
+
+        if config.isTranscriptionTagEnabled && !config.effectiveTranscriptionTagText.isEmpty {
+            return config.effectiveTranscriptionTagTargets.contains { $0.herdrAgent != nil }
+        }
+
+        return false
+    }
+
+    public static func shouldPrewarmASR(for target: ResolvedTarget, config: VoxConfig) -> Bool {
+        if target.needsASR {
+            return true
+        }
+        if config.isAnnotateRawAudioWithTranscriptEnabled &&
+            (target.action.type == .audioPath || target.action.type == .audioFilePaste) {
+            return true
+        }
+        return false
     }
 
     @MainActor
